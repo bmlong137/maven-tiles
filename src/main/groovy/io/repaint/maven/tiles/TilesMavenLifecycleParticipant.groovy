@@ -141,7 +141,10 @@ class TilesMavenLifecycleParticipant extends AbstractMavenLifecycleParticipant {
 	@Inject
 	MavenResourcesFiltering mavenResourcesFiltering
 
-	NotDefaultModelCache modelCache
+    @Inject
+    TileVersionFilter tileVersionFilter
+
+    NotDefaultModelCache modelCache
 
 	MavenSession mavenSession
 
@@ -164,6 +167,7 @@ class TilesMavenLifecycleParticipant extends AbstractMavenLifecycleParticipant {
 	Map<String, Artifact> unprocessedTiles = [:]
 	Map<String,TileModel> tilesByExecution = [:];
 
+    String tileVersionFilterParamValue;
 	String applyBeforeParent;
 
 	/**
@@ -227,7 +231,13 @@ class TilesMavenLifecycleParticipant extends AbstractMavenLifecycleParticipant {
 				}
 
 				ProjectBuildingRequest pbr = mavenSession.request.projectBuildingRequest
-				MavenProject tileProject = projectBuilder.build(pomResult.originatingArtifact, pbr).getProject()
+				MavenProject tileProject
+				if (isReactorModelComplete(mavenSession) || pomResult.originatingArtifact != null) {
+					tileProject = projectBuilder.build(pomResult.originatingArtifact, pbr).getProject()
+				} else {
+					// Fallback in case reactor model is not complete, like for IDE sync
+					tileProject = projectBuilder.build(pomArtifact.file, pbr).getProject()
+				}
 				tileArtifact.file = FilteringHelper.getTile(tileProject, mavenSession, mavenFileFilter, mavenResourcesFiltering)
 			}
 
@@ -452,6 +462,9 @@ class TilesMavenLifecycleParticipant extends AbstractMavenLifecycleParticipant {
 		tileDiscoveryOrder.clear()
 		unprocessedTiles.clear()
 		tilesByExecution.clear()
+
+		// the version filter only comes from the project itself, not from any tiles it pulls in
+		tileVersionFilterParamValue = readTileVersionFilter(project.model)
 
 		// collect the first set of tiles
 		parseConfiguration(project.model, project.file)
@@ -773,12 +786,26 @@ class TilesMavenLifecycleParticipant extends AbstractMavenLifecycleParticipant {
 		projectModel.reporting = newModel.reporting
 
 
-		// update model (test) source directory, which is the first entry and might have been set through a tile
+		// update model (test) source directory, which is the first entry and might have been set through a tile.
+		// Use the add/remove methods rather than mutating the list returned by the getter directly, as Maven 4.0.0
+		// returns a copy from those getters (mutating it is a no-op and logs a warning).
 		if (projectModel.build.sourceDirectory) {
-			project.compileSourceRoots[0] = projectModel.build.sourceDirectory;
+			String existingSourceRoot = project.compileSourceRoots ? project.compileSourceRoots[0] : null
+			if (existingSourceRoot != projectModel.build.sourceDirectory) {
+				if (existingSourceRoot != null) {
+					project.removeCompileSourceRoot(existingSourceRoot)
+				}
+				project.addCompileSourceRoot(projectModel.build.sourceDirectory)
+			}
 		}
 		if (projectModel.build.testSourceDirectory) {
-			project.testCompileSourceRoots[0] = projectModel.build.testSourceDirectory;
+			String existingTestSourceRoot = project.testCompileSourceRoots ? project.testCompileSourceRoots[0] : null
+			if (existingTestSourceRoot != projectModel.build.testSourceDirectory) {
+				if (existingTestSourceRoot != null) {
+					project.removeTestCompileSourceRoot(existingTestSourceRoot)
+				}
+				project.addTestCompileSourceRoot(projectModel.build.testSourceDirectory)
+			}
 		}
 
 		// for tile provided LifecycleMapping in m2e we need to modifiy the original model
@@ -947,6 +974,16 @@ class TilesMavenLifecycleParticipant extends AbstractMavenLifecycleParticipant {
 		}
 	}
 
+	@CompileStatic(TypeCheckingMode.SKIP)
+	protected static String readTileVersionFilter(Model model) {
+		return model.build?.plugins
+			?.find({ Plugin plugin -> plugin.groupId == TILEPLUGIN_GROUP && plugin.artifactId == TILEPLUGIN_ARTIFACT})
+			?.configuration
+			?.getChild("tileVersionFilter")
+			?.value
+			?.trim()
+	}
+
 	/**
 	 * Used for when we have a TileModel (we have read directly) so we support the extra syntax.
 	 */
@@ -1001,15 +1038,42 @@ class TilesMavenLifecycleParticipant extends AbstractMavenLifecycleParticipant {
 		}
 	}
 
-	void resolveVersionRange(MavenProject project, Artifact tileArtifact) {
-		def versionRangeRequest = new VersionRangeRequest(RepositoryUtils.toArtifact(tileArtifact),
-			RepositoryUtils.toRepos(project?.remoteArtifactRepositories), null)
+    void resolveVersionRange(MavenProject project, Artifact tileArtifact) {
+        def versionRangeRequest = new VersionRangeRequest(RepositoryUtils.toArtifact(tileArtifact),
+                RepositoryUtils.toRepos(project?.remoteArtifactRepositories), null)
 
-		def versionRangeResult = versionRangeResolver.resolveVersionRange(mavenSession?.repositorySession, versionRangeRequest)
+        def versionRangeResult = versionRangeResolver.resolveVersionRange(mavenSession?.repositorySession, versionRangeRequest)
 
-		if (versionRangeResult?.versions) {
-			tileArtifact.version = versionRangeResult.highestVersion
-		}
+        if (versionRangeResult?.versions) {
+            String filteredVersion = null
+            if (tileVersionFilterParamValue) {
+                def repositorySession = mavenSession?.repositorySession
+                if (repositorySession == null) {
+                    logger.warn("No repository session available, tileVersionFilter '{}' ignored for tile {}",
+                            tileVersionFilterParamValue, tileArtifact)
+                } else if (tileVersionFilter.isApplicable(repositorySession)) {
+                    filteredVersion = tileVersionFilter.latestFilteredVersion(tileVersionFilterParamValue,
+                            versionRangeRequest, versionRangeResult, repositorySession)
+                } else {
+                    logger.warn("""Tile version filter is configured for tile plugin but current maven version '{}' does not support version filtering. Please update maven to 3.10.0 or newer.""",
+                            mavenSession.getProperties().get("systemProperties").getAt("maven.version"))
+                }
+            }
+
+            tileArtifact.version = filteredVersion ?: versionRangeResult.highestVersion.toString()
+        }
+
+    }
+
+	/**
+	 * Checks if the reactor model has been built fully. The strongest indicator is the existence of
+	 * the project dependency graph in the Maven session.
+	 * <p>
+	 * If the reactor model is not fully built, it probably means the session was not created by Maven
+	 * and merging tiles might also fail.
+	 */
+	static boolean isReactorModelComplete(MavenSession session) {
+		return session?.projectDependencyGraph
 	}
 
 }

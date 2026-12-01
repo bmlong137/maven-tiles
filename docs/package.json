@@ -1,4 +1,4 @@
- {
+{
   "name": "maven-tiles",
   "type": "module",
   "version": "0.0.1",
@@ -10,13 +10,17 @@
     "astro": "astro"
   },
   "dependencies": {
-    "@astrojs/starlight": "^0.11.1",
-    "astro": "^4.4.3",
-    "sharp": "^0.32.6"
+    "@astrojs/starlight": "^0.43.1",
+    "astro": "^7.4.13",
+    "sharp": "^0.35.5"
   },
   "pnpm": {
     "overrides": {
       "zod@<=3.22.2": ">=3.22.3"
-    }
+    },
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "sharp"
+    ]
   }
 }

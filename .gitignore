@@ -1,9 +1,11 @@
 # Ignore hidden files
+!.mvn
 .*
 **/.*
 
 # Ignore backups
 *.versionsBackup
+*.orig
 
 # Ignore target directory
 target
@@ -22,3 +24,8 @@ docs/node_modules
 
 # and iDEA
 *.iml
+
+# Others
+out
+dist
+ 
